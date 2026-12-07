@@ -50,6 +50,26 @@ ipa-sideload --wifi
 ipa-sideload --wifi ~/Downloads/'My App.ipa'
 ```
 
+## Automatic refresh
+
+After signing in and installing an IPA with this tool, enable background refresh:
+
+```sh
+ipa-sideload daemon start
+ipa-sideload daemon status
+```
+
+The macOS LaunchAgent checks at Mac login and every 15 minutes while your Mac is awake and logged in. It starts trying to renew each app two days before its signing profile expires. It uses USB when available, or Wi-Fi when the paired iPhone is reachable. If the iPhone is away or the Mac is asleep, the next available check picks up apps that are still due, including expired ones. [Apple’s LaunchAgent documentation](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
+
+The agent keeps private copies of the source IPAs under `~/Library/Application Support/sideload/refresh-sources`. When you first enable it, keep the original IPAs available so it can save copies for your existing installs. Reinstall from the source IPA if a tracked app has no copy. A tracked app can refresh when you’re signed in with the Apple Account used to install it. If Apple asks you to sign in again, run `ipa-sideload login` to resume pending checks.
+
+```sh
+ipa-sideload daemon run   # Check now for apps that are due
+ipa-sideload daemon stop  # Stop the background checks
+```
+
+`daemon status` shows the refresh log path and tells you if Apple sign-in is needed. If macOS requests signing-key access during a refresh, approve `/usr/bin/codesign` in the Keychain prompt.
+
 ## Signing backend
 
-The setup script installs `darkamenosa/sideload` at a pinned commit and applies `sideload.patch` for Apple sign-in, entitlement handling, and Wi-Fi. Its MIT license is included in `LICENSE.sideload`. [Upstream source](https://github.com/darkamenosa/sideload)
+The setup script installs `darkamenosa/sideload` at a pinned commit and applies `sideload.patch` for Apple sign-in, entitlement handling, Wi-Fi, and automatic refresh. Its MIT license is included in `LICENSE.sideload`. [Upstream source](https://github.com/darkamenosa/sideload)

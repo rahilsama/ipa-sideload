@@ -14,9 +14,132 @@
              os_version=FALLBACK_OS_VERSION,
              build=FALLBACK_OS_BUILD,
          )
+--- a/sideload/cache.py
++++ b/sideload/cache.py
+@@ -393,6 +393,10 @@
+         "udid": record.udid,
+         "installed_at": record.installed_at.isoformat(),
+         "ipa_path": record.ipa_path,
++        "refresh_ipa_path": record.refresh_ipa_path,
++        "profile_expires_at": (
++            record.profile_expires_at.isoformat() if record.profile_expires_at else None
++        ),
+     }
+ 
+ 
+@@ -435,6 +439,8 @@
+         udid=udid,
+         installed_at=installed_at,
+         ipa_path=ipa_path if isinstance(ipa_path, str) and ipa_path else None,
++        profile_expires_at=_parse_datetime(raw.get("profile_expires_at")),
++        refresh_ipa_path=_required_str(raw, "refresh_ipa_path"),
+     )
+ 
+ 
 --- a/sideload/cli.py
 +++ b/sideload/cli.py
-@@ -1080,8 +1080,7 @@
+@@ -291,14 +291,18 @@
+         action="store_true",
+         help="refresh every device that has install records",
+     )
++    refresh.add_argument(
++        "--due", action="store_true", help="refresh profiles due to expire over USB or Wi-Fi"
++    )
+ 
+     daemon = subparsers.add_parser(
+         "daemon", help="manage the daily auto refresh launchd agent"
+     )
+     daemon_sub = daemon.add_subparsers(dest="daemon_command", required=True)
+-    daemon_sub.add_parser(
++    daemon_install = daemon_sub.add_parser(
+         "install", help="write and load the refresh LaunchAgent plist"
+     )
++    daemon_install.add_argument("--launcher", help=argparse.SUPPRESS)
+     daemon_sub.add_parser(
+         "uninstall", help="unload and remove the refresh LaunchAgent plist"
+     )
+@@ -563,6 +567,7 @@
+         or settings.rotate_certificate,
+     )
+     config_mod.save_config(paths, settings)
++    daemon_mod.needs_login_path(paths).unlink(missing_ok=True)
+ 
+     print(f"account: {session.account.first_name} {session.account.last_name}".rstrip())
+     print(f"dsid: {session.dsid}")
+@@ -710,6 +715,7 @@
+     session: AppleSession
+     paths: config_mod.AppPaths
+     cache: cache_mod.ResourceCache
++    profile_expires_at: datetime | None = None
+ 
+ 
+ def _profile_covers(
+@@ -779,10 +785,17 @@
+     bundle_id: str,
+     udid: str | None,
+     certificate_der: bytes | None = None,
++    *,
++    renew_before: datetime | None = None,
++    renew_after: datetime | None = None,
+ ) -> ProvisioningProfile:
+     """Reuse a cached profile only when it still covers this team and device."""
+     profile = cache.find_profile_for_bundle(dsid, bundle_id)
+-    if profile is not None and _profile_covers(profile, team, udid, certificate_der):
++    if (
++        profile is not None
++        and _profile_covers(profile, team, udid, certificate_der)
++        and (renew_before is None or profile.expiration_date > renew_before)
++    ):
+         print(f"profile: reused ({profile.uuid})")
+         return profile
+     if profile is not None:
+@@ -804,6 +817,8 @@
+             ),
+         )
+     profile_mod.assert_profile_usable(profile, udid, bundle_id)
++    if renew_after is not None and profile.expiration_date <= renew_after:
++        raise errors.ProfileError(f"Apple has not issued a longer-lived profile for {bundle_id} yet")
+     return profile
+ 
+ 
+@@ -830,6 +845,8 @@
+         supported_devices=getattr(args, "supported_devices", None),
+         icon_path=getattr(args, "icon", None),
+     )
++    renew_before = getattr(args, "renew_before", None)
++    renew_after = getattr(args, "renew_after", None)
+     paths, settings, store, session = _load_session()
+     cache = cache_mod.ResourceCache(paths)
+ 
+@@ -850,6 +867,9 @@
+     if not ipa_path.is_file():
+         raise errors.UsageError(f"IPA file not found: {ipa_path}")
+     bundle = ipa_mod.extract_ipa(ipa_path)
++    expected_bundle_id = getattr(args, "expected_bundle_id", None)
++    if expected_bundle_id and bundle.main_bundle.bundle_identifier != expected_bundle_id:
++        raise errors.IPAError("the source IPA now contains a different app")
+ 
+     # Plugin removal runs here on purpose: before the App ID, profile,
+     # and entitlement loop below, with the bundle inventory recomputed
+@@ -998,6 +1018,8 @@
+         resigned_bundle_id,
+         udid,
+         identity_certificate_der,
++        renew_before=renew_before,
++        renew_after=renew_after,
+     )
+     profiles_by_root: dict[Path, ProvisioningProfile] = {
+         bundle.main_bundle.root: main_profile
+@@ -1027,6 +1049,8 @@
+             child_id,
+             udid,
+             identity_certificate_der,
++            renew_before=renew_before,
++            renew_after=renew_after,
+         )
+         app_bundle.embed_profile(child_profile.data)
+         profiles_by_root[app_bundle.root] = child_profile
+@@ -1080,8 +1104,7 @@
                      "  apps that need private entitlements install but are "
                      "killed at launch by amfid on a stock device"
                  )
@@ -26,6 +149,303 @@
  
      # steps 10 and 11: sign deepest first, then repack
      backend = signer_mod.KeychainSigner()
+@@ -1110,6 +1133,7 @@
+         session=session,
+         paths=paths,
+         cache=cache,
++        profile_expires_at=min(profile.expiration_date for profile in profiles_by_root.values()),
+     )
+ 
+ 
+@@ -1215,6 +1239,7 @@
+     profile_uuid: str,
+     dsid: str,
+     ipa_path: str | None = None,
++    profile_expires_at: datetime | None = None,
+ ) -> None:
+     """Record the install for doctor and refreshes, remember the
+     default device, and print the closing line."""
+@@ -1227,8 +1252,11 @@
+         udid=udid,
+         installed_at=datetime.now(UTC),
+         ipa_path=ipa_path,
++        profile_expires_at=profile_expires_at,
+     )
+     paths, _settings = _ensure_state()
++    if daemon_mod.default_daemon_paths().plist_path.is_file():
++        record = _stage_refresh_record(paths, record)
+     cache_mod.ResourceCache(paths).record_install(record)
+     _remember_default_device(udid)
+     print(f"installed: {resigned_bundle_id}")
+@@ -1268,6 +1296,7 @@
+             profile_uuid=cert_outcome.profile.uuid,
+             dsid=cert_outcome.profile.team_identifier,
+             ipa_path=str(Path(args.ipa).expanduser().resolve()),
++            profile_expires_at=cert_outcome.profile.expiration_date,
+         )
+         return 0
+ 
+@@ -1286,11 +1315,24 @@
+         profile_uuid=outcome.profile.uuid,
+         dsid=outcome.session.dsid,
+         ipa_path=str(Path(args.ipa).expanduser().resolve()),
++        profile_expires_at=outcome.profile_expires_at,
+     )
+     return 0
+ 
+ 
+ # ---------------------------------------------------------------- refresh
++
++
++def _stage_refresh_record(paths: config_mod.AppPaths, record: InstallRecord) -> InstallRecord:
++    try:
++        source = daemon_mod.stage_refresh_ipa(paths, record)
++    except OSError as exc:
++        print(f"could not save the refresh IPA for {record.resigned_bundle_id}: {exc}", file=sys.stderr)
++        return record
++    if source is None:
++        print(f"no source IPA for {record.resigned_bundle_id}; reinstall it to enable refresh", file=sys.stderr)
++        return record
++    return replace(record, refresh_ipa_path=str(source))
+ 
+ 
+ def _refresh_targets(
+@@ -1330,6 +1372,7 @@
+     cache: cache_mod.ResourceCache,
+     session_dsid: str,
+     work_dir: Path,
++    renew_before: datetime | None = None,
+ ) -> daemon_mod.RefreshAppOutcome:
+     """Refresh one app: re-sign it from its recorded source IPA with the
+     cached certificate, App ID, and profile (reused by the sign
+@@ -1360,7 +1403,15 @@
+             f"installed with another Apple ID (dsid {record.dsid}); "
+             "log in with that account to refresh it",
+         )
+-    ipa_path = daemon_mod.source_ipa_for(record)
++    if renew_before is not None:
++        ipa_path = Path(record.refresh_ipa_path) if record.refresh_ipa_path else None
++        if ipa_path is None or not ipa_path.is_file():
++            return _outcome(
++                daemon_mod.RefreshStatus.SKIPPED,
++                "no saved source IPA; run ipa-sideload daemon start from Terminal to save it",
++            )
++    else:
++        ipa_path = daemon_mod.source_ipa_for(record)
+     if ipa_path is None:
+         # The record is kept; the file may come back.
+         return _outcome(
+@@ -1369,13 +1420,20 @@
+         )
+ 
+     output = work_dir / f"{ipa_path.stem}.refresh.ipa"
++    previous_profile = cache.load_profile(record.dsid, record.profile_uuid) if renew_before else None
++    installed_expiry = record.profile_expires_at
++    if installed_expiry is None and previous_profile is not None:
++        installed_expiry = previous_profile.expiration_date
+     sign_args = argparse.Namespace(
+         ipa=str(ipa_path),
+         output=str(output),
+         bundle_id=record.resigned_bundle_id,
+-        team=None,
++        team=previous_profile.team_identifier if previous_profile else None,
+         strict_entitlements=False,
+         udid=udid,
++        expected_bundle_id=record.original_bundle_id if renew_before else None,
++        renew_before=renew_before,
++        renew_after=installed_expiry if renew_before else None,
+     )
+     try:
+         device_name: str | None = None
+@@ -1396,6 +1454,7 @@
+             outcome.output_ipa,
+             _progress,
+             bundle_id=outcome.resigned_bundle_id,
++            **({"timeout": 1200.0} if renew_before else {}),
+         )
+     except errors.SessionExpiredError:
+         # Stop the whole run: no Apple call beyond the first rejection.
+@@ -1412,7 +1471,12 @@
+         return _outcome(daemon_mod.RefreshStatus.FAILED, exc.message)
+ 
+     cache.record_install(
+-        replace(record, profile_uuid=outcome.profile.uuid, installed_at=datetime.now(UTC))
++        replace(
++            record,
++            profile_uuid=outcome.profile.uuid,
++            installed_at=datetime.now(UTC),
++            profile_expires_at=outcome.profile_expires_at,
++        )
+     )
+     return _outcome(daemon_mod.RefreshStatus.REFRESHED, f"re-signed from {ipa_path}")
+ 
+@@ -1428,6 +1492,9 @@
+     """
+     if args.all and args.udid:
+         raise errors.UsageError("--all and --udid are mutually exclusive")
++    if getattr(args, "due", False):
++        return _refresh_due(args)
++
+     paths, settings, _store, session = _load_session()
+     daemon_mod.assert_no_pending_rotation(settings)
+     cache = cache_mod.ResourceCache(paths)
+@@ -1438,16 +1505,78 @@
+         return errors.EXIT_ERROR
+ 
+     connected = {
+-        usbmux_mod.normalize_udid(device.udid) for device in transport.list_devices()
++        usbmux_mod.normalize_udid(device.udid): transport for device in transport.list_devices()
+     }
++    return _refresh_connected(targets, connected, cache, session.dsid)
++
++
++def _refresh_due(args: argparse.Namespace) -> int:
++    paths, settings = _ensure_state()
++    marker = daemon_mod.needs_login_path(paths)
++    if marker.is_file():
++        return errors.EXIT_REAUTH
++
++    cache = cache_mod.ResourceCache(paths)
++    threshold = datetime.now(UTC) + daemon_mod.RENEWAL_WINDOW
++    due = []
++    for udid, records in _refresh_targets(cache, settings, args.udid, bool(args.all)):
++        pending = []
++        for record in records:
++            expiry = record.profile_expires_at
++            if expiry is None:
++                profile = cache.load_profile(record.dsid, record.profile_uuid)
++                expiry = profile.expiration_date if profile is not None else None
++            if expiry is None or expiry <= threshold:
++                pending.append(record)
++        if pending:
++            due.append((udid, pending))
++    if not due:
++        return errors.EXIT_OK
++
++    connected = {}
++    for network in (False, True):
++        transport = usbmux_mod.LibimobiledeviceTransport(network=network)
++        for device in transport.list_devices():
++            connected.setdefault(usbmux_mod.normalize_udid(device.udid), transport)
++    online = [target for target in due if usbmux_mod.normalize_udid(target[0]) in connected]
++    if not online:
++        return errors.EXIT_OK
++
++    try:
++        _, _, _, session = _load_session()
++        daemon_mod.assert_no_pending_rotation(settings)
++        targets = [
++            (udid, [record for record in records if record.dsid == session.dsid])
++            for udid, records in online
++        ]
++        targets = [(udid, records) for udid, records in targets if records]
++        if not targets:
++            return errors.EXIT_OK
++        print(f"automatic refresh check: {_format_datetime(datetime.now(UTC))}")
++        return _refresh_connected(targets, connected, cache, session.dsid, threshold)
++    except errors.SessionExpiredError:
++        config_mod.atomic_write_bytes(marker, b"")
++        print("Automatic refresh needs Apple Account sign-in. Run ipa-sideload login.", file=sys.stderr)
++        return errors.EXIT_REAUTH
++
++
++def _refresh_connected(
++    targets: list[tuple[str, list[InstallRecord]]],
++    connected: dict[str, usbmux_mod.LibimobiledeviceTransport],
++    cache: cache_mod.ResourceCache,
++    session_dsid: str,
++    renew_before: datetime | None = None,
++) -> int:
+     outcomes: list[daemon_mod.RefreshAppOutcome] = []
+     with tempfile.TemporaryDirectory(prefix="sideload-refresh-") as work_dir:
+         for device_udid, records in targets:
+             if not records:
+                 print(f"no install records for device {device_udid}; nothing to refresh")
+                 continue
+-            if usbmux_mod.normalize_udid(device_udid) not in connected:
+-                print(f"skipping device {device_udid}: it is not connected over USB")
++            transport = connected.get(usbmux_mod.normalize_udid(device_udid))
++            if transport is None:
++                connection = "Wi-Fi" if config_mod.use_network() else "USB"
++                print(f"skipping device {device_udid}: it is not connected over {connection}")
+                 outcomes.extend(
+                     daemon_mod.skip_outcomes(records, "device not connected")
+                 )
+@@ -1482,8 +1611,9 @@
+                         device_udid,
+                         transport,
+                         cache,
+-                        session.dsid,
++                        session_dsid,
+                         Path(work_dir),
++                        renew_before,
+                     )
+                 )
+     print(daemon_mod.format_refresh_summary(outcomes), end="")
+@@ -1495,8 +1625,27 @@
+ 
+ def cmd_daemon_install(args: argparse.Namespace) -> int:
+     """Write and load the daily refresh LaunchAgent plist."""
+-    _ensure_state()  # the log directory must exist for launchd to write
++    paths, _settings = _ensure_state()  # launchd needs the log directory
+     agent = daemon_mod.RefreshDaemon()
++    launcher = getattr(args, "launcher", None)
++    if launcher:
++        interval = daemon_mod.BACKGROUND_INTERVAL_SECONDS
++        with daemon_mod.operation_lock(paths) as acquired:
++            if not acquired:
++                raise errors.DaemonError("another signing or refresh operation is running; try again shortly")
++            cache = cache_mod.ResourceCache(paths)
++            for records in cache.load_all_install_records().values():
++                for record in records:
++                    staged = _stage_refresh_record(paths, record)
++                    if staged != record:
++                        cache.record_install(staged)
++            plist_path = agent.install([launcher, "daemon", "run"], interval, run_at_load=True)
++        agent.kickstart()
++        print(f"Automatic refresh is enabled. Checking every {interval // 60} minutes.")
++        print(f"launch agent: {plist_path}")
++        print(f"log: {agent.paths.log_path}")
++        return 0
++
+     plist_path = agent.install()
+     print(f"launch agent: {plist_path}")
+     print(f"command: {' '.join(daemon_mod.refresh_program_arguments())}")
+@@ -1531,6 +1680,8 @@
+     state = "present" if status.plist_exists else "missing"
+     print(f"plist: {state} ({agent.paths.plist_path})")
+     print("agent: loaded" if status.loaded else "agent: not loaded")
++    if daemon_mod.needs_login_path(config_mod.get_paths()).is_file():
++        print("Apple Account sign-in is required. Run ipa-sideload login.")
+     print(f"log: {agent.paths.log_path}")
+     return 0
+ 
+@@ -1644,7 +1795,24 @@
+             handler = _DAEMON_HANDLERS[args.daemon_command]
+         else:
+             handler = _COMMAND_HANDLERS[args.command]
+-        return handler(args)
++        if args.command not in {"sign", "install", "refresh", "uninstall"} and not (
++            args.command == "auth" and args.auth_command in {"login", "logout"}
++        ):
++            return handler(args)
++        with daemon_mod.operation_lock(config_mod.get_paths()) as acquired:
++            if not acquired:
++                if args.command == "refresh" and args.due:
++                    return errors.EXIT_OK
++                raise errors.DaemonError("another signing or refresh operation is running; try again shortly")
++            result = handler(args)
++        if args.command == "auth" and args.auth_command == "login" and result == errors.EXIT_OK:
++            agent = daemon_mod.RefreshDaemon()
++            if agent.paths.plist_path.is_file():
++                try:
++                    agent.kickstart()
++                except errors.DaemonError:
++                    print("Automatic refresh will check again at its next interval.", file=sys.stderr)
++        return result
+     except errors.SessionExpiredError as exc:
+         print(f"error: {exc.message}", file=sys.stderr)
+         print("run: sideload auth login", file=sys.stderr)
 --- a/sideload/config.py
 +++ b/sideload/config.py
 @@ -156,6 +156,10 @@
@@ -39,6 +459,156 @@
  
  
  def find_tool(name: str) -> str | None:
+--- a/sideload/daemon.py
++++ b/sideload/daemon.py
+@@ -35,12 +35,18 @@
+ 
+ from __future__ import annotations
+ 
++import fcntl
++import hashlib
+ import os
+ import plistlib
++import shutil
+ import subprocess
+ import sys
+-from collections.abc import Callable, Sequence
++import tempfile
++from collections.abc import Callable, Iterator, Sequence
++from contextlib import contextmanager
+ from dataclasses import dataclass
++from datetime import timedelta
+ from enum import Enum
+ from pathlib import Path
+ 
+@@ -56,6 +62,8 @@
+ # Daily cadence: profiles last 7 days, so a daily attempt refreshes in
+ # time even when the Mac sleeps through a day.
+ START_INTERVAL_SECONDS = 86400
++BACKGROUND_INTERVAL_SECONDS = 900
++RENEWAL_WINDOW = timedelta(days=2)
+ 
+ LAUNCHCTL = "launchctl"
+ _LAUNCHCTL_TIMEOUT_SECONDS = 30.0
+@@ -117,6 +125,8 @@
+     program_arguments: Sequence[str],
+     log_path: str | Path,
+     start_interval: int = START_INTERVAL_SECONDS,
++    *,
++    run_at_load: bool = False,
+ ) -> dict[str, object]:
+     """The LaunchAgent job description as a plist dict.
+ 
+@@ -128,7 +138,7 @@
+         "Label": LAUNCH_AGENT_LABEL,
+         "ProgramArguments": list(program_arguments),
+         "StartInterval": start_interval,
+-        "RunAtLoad": False,
++        "RunAtLoad": run_at_load,
+         "StandardOutPath": str(log_path),
+         "StandardErrorPath": str(log_path),
+     }
+@@ -193,6 +203,45 @@
+         return None
+     path = Path(record.ipa_path).expanduser()
+     return path if path.is_file() else None
++
++
++def needs_login_path(paths: config.AppPaths) -> Path:
++    return paths.root / "refresh-needs-login"
++
++
++def stage_refresh_ipa(paths: config.AppPaths, record: InstallRecord) -> Path | None:
++    """Save a source IPA where the agent can read it without Downloads access."""
++    if record.refresh_ipa_path:
++        saved = Path(record.refresh_ipa_path)
++        if saved.is_file():
++            return saved
++    source = source_ipa_for(record)
++    if source is None:
++        return None
++
++    folder = paths.root / "refresh-sources"
++    folder.mkdir(mode=0o700, exist_ok=True)
++    key = "\0".join((record.udid, record.dsid, record.resigned_bundle_id))
++    destination = folder / (hashlib.sha256(key.encode()).hexdigest() + ".ipa")
++    with tempfile.TemporaryDirectory(dir=folder) as stage:
++        copy = Path(stage) / "source.ipa"
++        shutil.copyfile(source, copy)
++        copy.chmod(0o600)
++        os.replace(copy, destination)
++    return destination
++
++
++@contextmanager
++def operation_lock(paths: config.AppPaths) -> Iterator[bool]:
++    """Serialize signing, refreshes, and sign-in across terminal and launchd runs."""
++    paths.root.mkdir(mode=0o700, parents=True, exist_ok=True)
++    with (paths.root / "operation.lock").open("a") as handle:
++        try:
++            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            yield False
++        else:
++            yield True
+ 
+ 
+ def skip_outcomes(
+@@ -288,10 +337,16 @@
+         """True when launchd currently lists the agent."""
+         return self._run(["list", LAUNCH_AGENT_LABEL]).returncode == 0
+ 
++    def kickstart(self) -> None:
++        if self.is_loaded():
++            self._run(["kickstart", self._service_target()])
++
+     def install(
+         self,
+         program_arguments: Sequence[str] | None = None,
+         start_interval: int = START_INTERVAL_SECONDS,
++        *,
++        run_at_load: bool = False,
+     ) -> Path:
+         """Write the plist and load it, replacing any loaded copy.
+ 
+@@ -305,11 +360,22 @@
+             else refresh_program_arguments(),
+             self.paths.log_path,
+             start_interval=start_interval,
+-        )
++            run_at_load=run_at_load,
++        )
++        if state_home := os.environ.get(config.ENV_SIDELOAD_HOME):
++            plist["EnvironmentVariables"] = {
++                config.ENV_SIDELOAD_HOME: str(Path(state_home).expanduser().resolve())
++            }
++        loaded = self.is_loaded()
++        if loaded and self.paths.plist_path.is_file():
++            if self.paths.plist_path.read_bytes() == plistlib.dumps(plist):
++                return self.paths.plist_path
++        if loaded:
++            # Replace the loaded agent so the new plist takes effect.
++            result = self._run(["bootout", self._service_target()])
++            if result.returncode != 0 and self.is_loaded():
++                raise DaemonError("launchctl could not unload the existing refresh agent")
+         write_plist(self.paths.plist_path, plist)
+-        if self.is_loaded():
+-            # Replace the loaded agent so the new plist takes effect.
+-            self._run(["bootout", self._service_target()])
+         result = self._run(["bootstrap", self._gui_domain(), str(self.paths.plist_path)])
+         if result.returncode != 0:
+             legacy = self._run(["load", str(self.paths.plist_path)])
+@@ -339,7 +405,9 @@
+         if self.is_loaded() or existed:
+             result = self._run(["bootout", self._service_target()])
+             if result.returncode != 0:
+-                self._run(["unload", str(self.paths.plist_path)])
++                legacy = self._run(["unload", str(self.paths.plist_path)])
++                if legacy.returncode != 0 and self.is_loaded():
++                    raise DaemonError("launchctl could not stop the refresh agent")
+         if existed:
+             self.paths.plist_path.unlink()
+         return existed
 --- a/sideload/device/installer.py
 +++ b/sideload/device/installer.py
 @@ -250,7 +250,8 @@
@@ -46,24 +616,55 @@
          self, args: Sequence[str], timeout: float | None = None
      ) -> subprocess.CompletedProcess[str]:
 -        return _run_subprocess([self._tool_path(), *[str(arg) for arg in args]], timeout=timeout)
-+        network_options = ["-n"] if config.use_network() else []
++        network_options = ["-n"] if self.transport.network else []
 +        return _run_subprocess([self._tool_path(), *network_options, *args], timeout=timeout)
  
      def _raise_connection_error(
          self, proc: subprocess.CompletedProcess[str], operation: str
+@@ -349,6 +350,8 @@
+         ipa_path: str,
+         progress: Callable[[str, int | None], None] | None = None,
+         bundle_id: str | None = None,
++        *,
++        timeout: float | None = None,
+     ) -> None:
+         """Install (upgrade) one IPA on the device.
+ 
+@@ -391,7 +394,10 @@
+         else:
+             args = ["-u", udid, "upgrade" if use_upgrade else "install", ipa_path]
+ 
+-        proc = self._run(args)
++        try:
++            proc = self._run(args, timeout=timeout)
++        except subprocess.TimeoutExpired as exc:
++            raise InstallError("the app transfer timed out; reconnect the iPhone") from exc
+         error = self._find_install_error(proc, "Upgrade" if use_upgrade else "Install")
+         if error is not None:
+             raise error
 --- a/sideload/device/usbmux.py
 +++ b/sideload/device/usbmux.py
-@@ -94,7 +94,8 @@
+@@ -78,6 +78,9 @@
+ class LibimobiledeviceTransport:
+     """Subprocess based transport over the libimobiledevice tools."""
+ 
++    def __init__(self, *, network: bool | None = None) -> None:
++        self.network = config.use_network() if network is None else network
++
+     def _tool_path(self, name: str) -> str:
+         """Resolve one tool or raise a TransportError naming it."""
+         path = config.find_tool(name)
+@@ -94,7 +97,8 @@
          args: Sequence[str],
          timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
      ) -> subprocess.CompletedProcess[str]:
 -        cmd = [self._tool_path(tool), *[str(arg) for arg in args]]
-+        network_options = ["-n"] if config.use_network() and tool != config.TOOL_IDEVICE_ID else []
++        network_options = ["-n"] if self.network and tool != config.TOOL_IDEVICE_ID else []
 +        cmd = [self._tool_path(tool), *network_options, *args]
          try:
              return _run_subprocess(cmd, timeout=timeout)
          except subprocess.TimeoutExpired as exc:
-@@ -109,12 +110,12 @@
+@@ -109,12 +113,12 @@
      # ------------------------------------------------------------ devices
  
      def list_devices(self) -> list[IOSDevice]:
@@ -74,10 +675,21 @@
          missing (hint: brew install libimobiledevice).
          """
 -        proc = self._run(config.TOOL_IDEVICE_ID, ["-l"])
-+        proc = self._run(config.TOOL_IDEVICE_ID, ["-n" if config.use_network() else "-l"])
++        proc = self._run(config.TOOL_IDEVICE_ID, ["-n" if self.network else "-l"])
          if proc.returncode != 0:
              detail = (proc.stderr or proc.stdout).strip()
              raise DeviceError(
+--- a/sideload/models.py
++++ b/sideload/models.py
+@@ -235,6 +235,8 @@
+     udid: str
+     installed_at: datetime
+     ipa_path: str | None = None
++    profile_expires_at: datetime | None = None
++    refresh_ipa_path: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
 --- a/sideload/signing/entitlements.py
 +++ b/sideload/signing/entitlements.py
 @@ -40,6 +40,7 @@

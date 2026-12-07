@@ -20,6 +20,7 @@ Usage
   ipa-sideload login
   ipa-sideload --devices [--wifi]
   ipa-sideload --pair [--udid UDID]
+  ipa-sideload daemon start|status|run|stop
 
 Run without an IPA path to choose from ~/Downloads, newest first.
 Use --wifi for an iPhone already paired with this Mac over USB and visible in Finder over Wi-Fi.
@@ -30,6 +31,25 @@ die() {
   print -ru2 -- "$*"
   exit 1
 }
+
+if [[ ${1:-} == daemon ]]; then
+  [[ -x $backend[1] ]] || die "Run the setup script in $project_dir first."
+  (( $# == 2 )) || die 'Usage: ipa-sideload daemon start|status|run|stop'
+  case $2 in
+    start)
+      launcher=${0:a}
+      installed_launcher=$HOME/.local/bin/ipa-sideload
+      if [[ -x $installed_launcher && ${installed_launcher:A} == ${0:A} ]]; then
+        launcher=$installed_launcher
+      fi
+      exec "${backend[@]}" daemon install --launcher "$launcher"
+      ;;
+    status) exec "${backend[@]}" daemon status ;;
+    run) exec "${backend[@]}" refresh --all --due ;;
+    stop) exec "${backend[@]}" daemon uninstall ;;
+    *) die 'Usage: ipa-sideload daemon start|status|run|stop' ;;
+  esac
+fi
 
 while (( $# )); do
   case $1 in

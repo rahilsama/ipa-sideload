@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.0
+
+- Add an opt-in macOS LaunchAgent that renews and reinstalls tracked apps over USB or Wi-Fi within two days of expiration.
+- Retry due apps when the phone is reachable again, including after expiration, and resume after Apple Account sign-in.
+- Keep private IPA copies for background signing and expose `daemon start`, `status`, `run`, and `stop`.
+
 ## v0.1.0
 
 - Install the CLI from GitHub Releases using curl.
