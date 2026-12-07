@@ -1,0 +1,80 @@
+#!/bin/sh
+
+set -eu
+
+die() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+case "${1:-}" in
+    -h|--help) printf '%s\n' 'Run ./setup from the extracted IPA Sideload folder, then run ./ipa-sideload.'; exit 0 ;;
+    '') ;;
+    *) die 'Usage: ./setup' ;;
+esac
+
+[ "$(uname -s)" = Darwin ] || die 'IPA Sideload requires macOS.'
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+cd "$project_dir"
+
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"
+set --
+command -v uv >/dev/null || set -- "$@" uv
+if ! command -v idevice_id >/dev/null || ! command -v ideviceinfo >/dev/null ||
+   ! command -v idevicepair >/dev/null || ! command -v ideviceinstaller >/dev/null; then
+    set -- "$@" ideviceinstaller
+fi
+if [ "$#" -gt 0 ]; then
+    command -v brew >/dev/null || die 'Install Homebrew from https://brew.sh, then run ./setup again.'
+    printf 'Installing dependencies with Homebrew: %s\n' "$*"
+    brew install "$@"
+fi
+
+venv="$project_dir/.venv"
+patch_file="$project_dir/sideload.patch"
+[ -r "$patch_file" ] || die 'sideload.patch is missing. Extract the full distribution archive again.'
+
+scratch_dir=$(/usr/bin/mktemp -d "$project_dir/.setup.XXXXXXXX")
+trap '/bin/rm -rf -- "$scratch_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+site_packages() {
+    "$1/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))'
+}
+
+if [ -e "$venv" ] || [ -L "$venv" ]; then
+    if ! site_dir=$(site_packages "$venv") ||
+       ! /usr/bin/patch -C -f -R -F 0 -d "$site_dir" -p1 < "$patch_file" >/dev/null 2>&1 ||
+       ! "$venv/bin/python" -m sideload --help >/dev/null; then
+        die 'The existing .venv does not match this release. Move it aside and run ./setup again.'
+    fi
+    printf '%s\n' 'The signing environment is already set up.'
+else
+    printf '%s\n' 'Setting up the signing environment.'
+    staged_venv="$scratch_dir/venv"
+    backend='sideload @ git+https://github.com/darkamenosa/sideload.git@f014cf0254dc7b61133c5a676577f15b1cd42038'
+    uv venv --python 3.12 --relocatable "$staged_venv"
+    uv pip install --link-mode copy --python "$staged_venv/bin/python" "$backend"
+    site_dir=$(site_packages "$staged_venv")
+    /usr/bin/patch -f -F 0 -d "$site_dir" -p1 < "$patch_file"
+    "$staged_venv/bin/python" -m sideload --help >/dev/null
+    "$staged_venv/bin/python" -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$staged_venv" "$venv"
+fi
+
+# Apple lists this intermediate for Apple Development code signing under WWDR G3.
+# https://www.apple.com/certificateauthority/
+fingerprint=dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f
+if ! /usr/bin/security find-certificate -a -Z -c 'Apple Worldwide Developer Relations Certification Authority' 2>/dev/null |
+     /usr/bin/grep -iFq "$fingerprint"; then
+    printf '%s\n' 'Adding the Apple WWDR G3 intermediate certificate to your login Keychain.'
+    certificate="$scratch_dir/AppleWWDRCAG3.cer"
+    /usr/bin/curl --proto '=https' --fail --silent --show-error --location --max-time 30 \
+        --output "$certificate" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+    digest=$(/usr/bin/shasum -a 256 "$certificate")
+    [ "${digest%% *}" = "$fingerprint" ] || die 'The downloaded Apple certificate did not match its expected fingerprint.'
+    /usr/bin/security verify-cert -c "$certificate" -p basic
+    /usr/bin/security add-certificates -k "$HOME/Library/Keychains/login.keychain-db" "$certificate"
+fi
+
+printf '\n%s\n' 'Setup complete. Run ./ipa-sideload to choose an IPA.'

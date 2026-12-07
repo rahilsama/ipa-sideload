@@ -1,0 +1,11 @@
+.venv/
+.setup.*
+.DS_Store
+__pycache__/
+.env
+.env.*
+*.ipa
+*.mobileprovision
+*.p12
+*.pem
+*.zip

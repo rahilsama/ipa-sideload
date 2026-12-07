@@ -1,0 +1,131 @@
+--- a/sideload/apple/anisette.py
++++ b/sideload/apple/anisette.py
+@@ -262,10 +262,11 @@
+             and groups[0].startswith("<")
+             and groups[1].startswith("<")
+         ):
+-            return f"{groups[0]} {groups[1]}"
++            os_group = groups[1].replace("<macOS;", "<Mac OS X;", 1)
++            return f"{groups[0]} {os_group}"
+         return CLIENT_INFO_TEMPLATE.format(
+             device_model=FALLBACK_DEVICE_MODEL,
+-            os_name="macOS",
++            os_name="Mac OS X",
+             os_version=FALLBACK_OS_VERSION,
+             build=FALLBACK_OS_BUILD,
+         )
+--- a/sideload/cli.py
++++ b/sideload/cli.py
+@@ -1080,8 +1080,7 @@
+                     "  apps that need private entitlements install but are "
+                     "killed at launch by amfid on a stock device"
+                 )
+-        for macho in app_bundle.signable_inventory():
+-            entitlements_by_path[str(macho.relative_to(root))] = merged
++        entitlements_by_path[str(app_bundle.executable.relative_to(root))] = merged
+ 
+     # steps 10 and 11: sign deepest first, then repack
+     backend = signer_mod.KeychainSigner()
+--- a/sideload/config.py
++++ b/sideload/config.py
+@@ -156,6 +156,10 @@
+     for directory in directories:
+         directory.mkdir(parents=True, exist_ok=True)
+         os.chmod(directory, 0o700)
++
++
++def use_network() -> bool:
++    return os.environ.get("IPA_SIDELOAD_NETWORK") == "1"
+ 
+ 
+ def find_tool(name: str) -> str | None:
+--- a/sideload/device/installer.py
++++ b/sideload/device/installer.py
+@@ -250,7 +250,8 @@
+     def _run(
+         self, args: Sequence[str], timeout: float | None = None
+     ) -> subprocess.CompletedProcess[str]:
+-        return _run_subprocess([self._tool_path(), *[str(arg) for arg in args]], timeout=timeout)
++        network_options = ["-n"] if config.use_network() else []
++        return _run_subprocess([self._tool_path(), *network_options, *args], timeout=timeout)
+ 
+     def _raise_connection_error(
+         self, proc: subprocess.CompletedProcess[str], operation: str
+--- a/sideload/device/usbmux.py
++++ b/sideload/device/usbmux.py
+@@ -94,7 +94,8 @@
+         args: Sequence[str],
+         timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
+     ) -> subprocess.CompletedProcess[str]:
+-        cmd = [self._tool_path(tool), *[str(arg) for arg in args]]
++        network_options = ["-n"] if config.use_network() and tool != config.TOOL_IDEVICE_ID else []
++        cmd = [self._tool_path(tool), *network_options, *args]
+         try:
+             return _run_subprocess(cmd, timeout=timeout)
+         except subprocess.TimeoutExpired as exc:
+@@ -109,12 +110,12 @@
+     # ------------------------------------------------------------ devices
+ 
+     def list_devices(self) -> list[IOSDevice]:
+-        """All USB devices currently visible to usbmuxd.
++        """All devices visible to usbmuxd over the selected connection.
+ 
+         Uses idevice_id -l. Raises TransportError when idevice_id is
+         missing (hint: brew install libimobiledevice).
+         """
+-        proc = self._run(config.TOOL_IDEVICE_ID, ["-l"])
++        proc = self._run(config.TOOL_IDEVICE_ID, ["-n" if config.use_network() else "-l"])
+         if proc.returncode != 0:
+             detail = (proc.stderr or proc.stdout).strip()
+             raise DeviceError(
+--- a/sideload/signing/entitlements.py
++++ b/sideload/signing/entitlements.py
+@@ -40,6 +40,7 @@
+ KEY_GET_TASK_ALLOW = "get-task-allow"
+ KEY_TEAM_IDENTIFIER = "com.apple.developer.team-identifier"
+ KEY_KEYCHAIN_ACCESS_GROUPS = "keychain-access-groups"
++KEY_APPLICATION_GROUPS = "com.apple.security.application-groups"
+ 
+ # Keys always rewritten from the profile so a re-signed binary can never
+ # keep the previous team's values (see DESIGN.md section 7).
+@@ -226,6 +227,9 @@
+                 # These are rewritten from the profile below; the app's
+                 # own values must never survive a re-sign.
+                 continue
++            if key == KEY_APPLICATION_GROUPS and key in base:
++                # App groups are concrete grants scoped to the developer team.
++                continue
+             if _is_granted(base, key):
+                 merged[key] = value
+             else:
+@@ -247,7 +251,14 @@
+     merged[KEY_TEAM_IDENTIFIER] = profile.team_identifier
+ 
+     if KEY_KEYCHAIN_ACCESS_GROUPS in base:
+-        merged[KEY_KEYCHAIN_ACCESS_GROUPS] = base[KEY_KEYCHAIN_ACCESS_GROUPS]
++        groups = _string_list(base[KEY_KEYCHAIN_ACCESS_GROUPS])
++        merged[KEY_KEYCHAIN_ACCESS_GROUPS] = [
++            application_identifier if group.endswith(".*") else group
++            for group in groups
++            if "*" not in group or (
++                group.endswith(".*") and application_identifier.startswith(group[:-1])
++            )
++        ]
+     else:
+         # Not granted: strip any copy (for example from "extra") and
+         # count it as dropped when the app itself requested groups.
+@@ -310,7 +321,13 @@
+     if groups is not None:
+         allowed = _string_list(base.get(KEY_KEYCHAIN_ACCESS_GROUPS))
+         requested = _string_list(groups)
+-        if any(group not in allowed for group in requested):
++        if any(
++            "*" in group or not any(
++                grant == group or (grant.endswith(".*") and group.startswith(grant[:-1]))
++                for grant in allowed
++            )
++            for group in requested
++        ):
+             problems.append(KEY_KEYCHAIN_ACCESS_GROUPS)
+ 
+     return problems

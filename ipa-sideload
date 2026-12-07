@@ -1,0 +1,163 @@
+#!/bin/zsh -f
+
+setopt extended_glob
+
+project_dir=${0:A:h}
+backend=( "$project_dir/.venv/bin/python" -m sideload )
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"
+directory=$HOME/Downloads
+ipa=''
+udid=''
+team=''
+action=install
+transport=USB
+discovery_flag=-l
+
+usage() {
+  cat <<'EOF'
+Usage
+  ipa-sideload [--wifi] [--directory DIR | IPA] [--udid UDID] [--team TEAM_ID]
+  ipa-sideload login
+  ipa-sideload --devices [--wifi]
+  ipa-sideload --pair [--udid UDID]
+
+Run without an IPA path to choose from ~/Downloads, newest first.
+Use --wifi for an iPhone already paired with this Mac over USB and visible in Finder over Wi-Fi.
+EOF
+}
+
+die() {
+  print -ru2 -- "$*"
+  exit 1
+}
+
+while (( $# )); do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --wifi) transport=Wi-Fi; discovery_flag=-n ;;
+    login|--login|--devices|--pair)
+      [[ $action == install ]] || die 'Choose one action per command.'
+      action=${1#--}
+      ;;
+    --directory|--udid|--team)
+      [[ -n ${2:-} && $2 != --* ]] || die "Missing value for $1."
+      case $1 in
+        --directory) directory=$2 ;;
+        --udid) udid=$2 ;;
+        --team) team=$2 ;;
+      esac
+      shift
+      ;;
+    --)
+      shift
+      (( $# == 1 )) && [[ -z $ipa ]] || die 'Pass one IPA file after --.'
+      ipa=$1
+      break
+      ;;
+    -*) die "Unknown option $1. Run ipa-sideload --help." ;;
+    *)
+      [[ -z $ipa && -n $1 ]] || die 'Pass one IPA file per install.'
+      ipa=$1
+      ;;
+  esac
+  shift
+done
+
+[[ -x $backend[1] ]] || die "Run the setup script in $project_dir first."
+
+export IPA_SIDELOAD_NETWORK=0
+if [[ $transport == Wi-Fi ]]; then
+  [[ $action != pair ]] || die 'Pair your iPhone over USB with ipa-sideload --pair.'
+  export IPA_SIDELOAD_NETWORK=1
+fi
+
+case $action in
+  login)
+    [[ -z $ipa ]] || die 'Usage: ipa-sideload login'
+    [[ -t 0 ]] || die 'Run ipa-sideload login in an interactive terminal.'
+    exec "${backend[@]}" auth login
+    ;;
+esac
+
+if [[ $action == install ]]; then
+  if [[ -z $ipa ]]; then
+    [[ -t 0 ]] || die 'Pass an IPA path when running without an interactive terminal.'
+    [[ -d $directory && -r $directory && -x $directory ]] || die "Cannot open $directory."
+    files=( "$directory"/(#i)*.ipa(N-.om) )
+    file_count=$#files
+    (( file_count )) || die "No IPA files in $directory."
+
+    print -ru2 -- 'Choose an IPA to install. Press Enter to cancel.'
+    for (( i = 1; i <= file_count; i++ )); do
+      printf '  %2d. %q\n' "$i" "${files[i]:t}" >&2
+    done
+    while true; do
+      read -r 'choice?IPA number: ' || exit 0
+      [[ -n $choice ]] || exit 0
+      if [[ $choice == [0-9]## && ${#choice} -le ${#file_count} ]] &&
+        (( 10#$choice >= 1 && 10#$choice <= file_count )); then
+        ipa=${files[10#$choice]}
+        break
+      fi
+      print -ru2 -- "Enter a number from 1 to $file_count."
+    done
+  fi
+  [[ ${ipa:l} == *.ipa && -f $ipa && -r $ipa ]] || die "Expected a readable .ipa file: $ipa"
+fi
+
+command -v idevice_id >/dev/null || die 'Install the device tools with brew install ideviceinstaller.'
+device_ids=$(idevice_id "$discovery_flag") || die "Could not list $transport devices."
+if [[ -z $device_ids ]]; then
+  if [[ $transport == Wi-Fi ]]; then
+    die 'No Wi-Fi device found. In Finder, enable “Show this iPhone when on Wi-Fi” while connected over USB, then unlock the iPhone on the same network.'
+  fi
+  die 'No USB device found. Connect and unlock your iPhone, then tap Trust if prompted.'
+fi
+[[ $action != devices ]] || exec "${backend[@]}" devices
+connected=( "${(@f)device_ids}" )
+if [[ -z $udid ]]; then
+  if (( $#connected > 1 )); then
+    "${backend[@]}" devices >&2
+    die "Several $transport devices are connected. Run again with --udid UDID."
+  fi
+  udid=$connected[1]
+elif (( connected[(Ie)$udid] == 0 )); then
+  die "No $transport device matches $udid. Run ipa-sideload --devices for USB or ipa-sideload --devices --wifi for Wi-Fi."
+fi
+
+if [[ $action == pair ]]; then
+  exec "${backend[@]}" devices --pair "--udid=$udid"
+fi
+
+command -v ideviceinstaller >/dev/null || die 'Install the device installer with brew install ideviceinstaller.'
+
+# This backend writes a signed copy next to its input. Stage a link so it
+# writes in a private temporary directory and records the original IPA path.
+# https://github.com/darkamenosa/sideload/blob/f014cf0254dc7b61133c5a676577f15b1cd42038/ACCEPTANCE.md
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ipa-sideload.XXXXXXXX") || die 'Could not create a temporary directory.'
+cleanup() {
+  [[ ! -f $work_dir/selected.signed.ipa ]] || /bin/unlink "$work_dir/selected.signed.ipa"
+  [[ ! -L $work_dir/selected.ipa ]] || /bin/unlink "$work_dir/selected.ipa"
+  /bin/rmdir "$work_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ln -s "${ipa:A}" "$work_dir/selected.ipa" || die 'Could not stage the selected IPA.'
+
+install_args=(install "$work_dir/selected.ipa" "--udid=$udid")
+[[ -z $team ]] || install_args+=( "--team=$team" )
+
+printf 'Installing %q over %s on device %s\n' "${ipa:t}" "$transport" "$udid"
+"${backend[@]}" "${install_args[@]}"
+result=$?
+if (( result == 3 )); then
+  if [[ ! -t 0 ]]; then
+    print -ru2 -- 'Run ipa-sideload login in an interactive terminal, then retry.'
+    exit 3
+  fi
+  "${backend[@]}" auth login || exit $?
+  "${backend[@]}" "${install_args[@]}"
+  result=$?
+fi
+exit $result
