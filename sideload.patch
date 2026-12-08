@@ -1,6 +1,59 @@
 --- a/sideload/apple/anisette.py
 +++ b/sideload/apple/anisette.py
-@@ -205,15 +205,17 @@
+@@ -39,8 +39,8 @@
+     timezone
+         falls back to "GMT" when NSTimeZone reports no abbreviation.
+
+-No third party anisette server is used: the data comes from this Mac's
+-own OS frameworks, the same source iTunes and Xcode use.
++The local provider uses this Mac's OS frameworks, the same source iTunes
++and Xcode use.
+
+ Ownership: AUTH agent.
+ """
+@@ -49,10 +49,11 @@
+
+ import os
+ from datetime import UTC, datetime
+-from typing import Any
++from typing import Any, Protocol
+
+ import objc  # type: ignore[import-untyped]  # pyobjc-core ships no stubs
+
++from sideload.config import AppPaths
+ from sideload.errors import AnisetteError
+ from sideload.models import AnisetteData
+
+@@ -119,6 +120,18 @@
+     keyword, so only the base identifier is sent.
+     """
+     return identifier.split("@", 1)[0]
++
++
++class AnisetteSource(Protocol):
++    def get_anisette(self) -> AnisetteData: ...
++
++
++def provider_for(paths: AppPaths, remote: bool) -> AnisetteSource:
++    if remote:
++        from sideload.apple.remote_anisette import RemoteAnisetteProvider
++
++        return RemoteAnisetteProvider(paths)
++    return AnisetteProvider()
+
+
+ class AnisetteProvider:
+@@ -163,8 +176,7 @@
+                     f"The Apple framework at {path} is not available on this Mac.",
+                     hint=(
+                         "anisette data requires macOS with the original system "
+-                        "frameworks (AOSKit, AuthKit); sideload refuses to use "
+-                        "third party anisette servers"
++                        "frameworks (AOSKit, AuthKit). Try ipa-sideload login --remote."
+                     ),
+                 )
+         try:
+@@ -205,15 +217,17 @@
                  f"AOSUtilities could not produce OTP headers: {exc}",
                  hint="sign in to an Apple ID once in System Settings so this Mac is provisioned",
              ) from exc
@@ -16,8 +69,8 @@
 +            raise AnisetteError(
 +                "macOS could not generate local Apple Account sign-in data "
 +                f"(missing {', '.join(missing)}).",
-+                hint=("Check your Apple Account in System Settings, then run ipa-sideload login --check. "
-+                      "For certificate signing, use --p12 and --profile with your Apple-issued files."),
++                hint=("Try ipa-sideload login --remote. "
++                      "Use ipa-sideload login --check --local to recheck this Mac’s local sign-in data."),
              )
 -        headers = {str(key): str(value) for key, value in dict(raw).items()}
 -        for key in ("X-Apple-MD", "X-Apple-MD-M"):
@@ -26,7 +79,7 @@
          return headers
  
      def _machine_serial(self) -> str:
-@@ -262,10 +264,11 @@
+@@ -262,10 +276,11 @@
              and groups[0].startswith("<")
              and groups[1].startswith("<")
          ):
@@ -40,6 +93,250 @@
              os_version=FALLBACK_OS_VERSION,
              build=FALLBACK_OS_BUILD,
          )
+--- a/sideload/apple/auth.py
++++ b/sideload/apple/auth.py
+@@ -106,7 +106,7 @@
+ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+-from sideload.apple.anisette import AnisetteProvider
++from sideload.apple.anisette import AnisetteSource
+ from sideload.errors import AuthError, TwoFactorError
+ from sideload.models import Account, AnisetteData, AppleSession
+
+@@ -482,7 +482,7 @@
+     }
+
+
+-def build_cpd(anisette: AnisetteProvider, client_time: str) -> dict[str, object]:
++def build_cpd(anisette: AnisetteSource, client_time: str) -> dict[str, object]:
+     """Build the GSA client parameter dictionary ("cpd").
+
+     Exact dict, verified in ALTAppleAPI+Authentication.m:
+@@ -543,7 +543,7 @@
+ class GrandSlamClient:
+     """Performs Grand Slam login and returns a usable AppleSession."""
+
+-    def __init__(self, anisette: AnisetteProvider) -> None:
++    def __init__(self, anisette: AnisetteSource) -> None:
+         """Store the anisette provider and prepare an HTTP session.
+
+         The HTTP client must keep cookies for the duration of one login
+@@ -776,8 +776,9 @@
+         encoded = base64.b64encode(f"{adsid}:{idms_token}".encode()).decode(
+             "ascii"
+         )
+-        groups = data.device_description.split()
+-        head = " ".join(groups[:2]) if len(groups) >= 2 else data.device_description
++        model, first_end, remainder = data.device_description.partition(">")
++        system, second_end, _ = remainder.partition(">")
++        head = f"{model}{first_end}{system}{second_end}" if second_end else data.device_description
+         return {
+             "X-Apple-Identity-Token": encoded,
+             "X-Apple-Client-App-Name": "Messages",
+@@ -831,7 +832,7 @@
+             "Content-Type": "text/x-xml-plist",
+             "X-MMe-Client-Info": data.device_description,
+             "Accept": "*/*",
+-            "User-Agent": GSA_USER_AGENT,
++            "User-Agent": data.user_agent or GSA_USER_AGENT,
+             # Apple's edge allows two requests per connection and answers
+             # the third with HTML 503; never reuse the connection.
+             "Connection": "close",
+--- a/sideload/apple/developer.py
++++ b/sideload/apple/developer.py
+@@ -83,7 +83,7 @@
+
+ import requests
+
+-from sideload.apple.anisette import AnisetteProvider
++from sideload.apple.anisette import AnisetteSource
+ from sideload.errors import (
+     AppIDQuotaExceededError,
+     BundleIdentifierUnavailableError,
+@@ -211,7 +211,7 @@
+ class DeveloperServiceClient:
+     """Typed client over the QH65B2 plist action API."""
+
+-    def __init__(self, session: AppleSession, anisette: AnisetteProvider) -> None:
++    def __init__(self, session: AppleSession, anisette: AnisetteSource) -> None:
+         """Store session credentials and prepare the HTTP client."""
+         self._session = session
+         self._anisette = anisette
+--- /dev/null
++++ b/sideload/apple/remote_anisette.py
+@@ -0,0 +1,171 @@
++"""Opt-in Anisette v3 client using the public Mac provider listed by SideStore."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++import plistlib
++import secrets
++from datetime import datetime
++from urllib.parse import urlsplit
++from uuid import UUID
++
++import requests
++from websockets.exceptions import WebSocketException
++from websockets.sync.client import ClientConnection, connect
++
++from sideload.apple.anisette import FALLBACK_DEVICE_SERIAL, _client_time
++from sideload.config import AppPaths, atomic_write_json, load_json
++from sideload.errors import AnisetteError
++from sideload.models import AnisetteData
++
++HOST = "mac-ani.jkcoxson.com"
++APPLE_LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
++TIMEOUT = 15
++
++
++def _field(payload: dict[str, object], key: str) -> str:
++    value = payload[key]
++    if not isinstance(value, str) or not value or len(value) > 65536:
++        raise ValueError(f"invalid {key}")
++    if not value.isascii() or not value.isprintable() or value.strip() != value:
++        raise ValueError(f"invalid {key}")
++    return value
++
++
++def _apple_url(value: str) -> str:
++    url = urlsplit(value)
++    if (url.scheme, url.hostname, url.port) not in {
++        ("https", "gsa.apple.com", None), ("https", "gsa.apple.com", 443),
++    } or url.username is not None or url.password is not None:
++        raise ValueError("unexpected Apple provisioning URL")
++    return value
++
++
++def _request(http: requests.Session, method: str, url: str, **kwargs) -> requests.Response:
++    response = http.request(method, url, timeout=TIMEOUT, allow_redirects=False, **kwargs)
++    if response.status_code != 200:
++        raise AnisetteError(f"{urlsplit(url).hostname} answered HTTP {response.status_code} during sign-in setup.")
++    return response
++
++
++class RemoteAnisetteProvider:
++    def __init__(self, paths: AppPaths) -> None:
++        self.state = paths.root / "remote-anisette.json"
++
++    def get_anisette(self) -> AnisetteData:
++        try:
++            with requests.Session() as remote:
++                remote.trust_env = False
++                cached = load_json(self.state)
++                if cached is not None:
++                    data = self._headers(remote, cached)
++                    if data is not None:
++                        return data
++                return self._enroll(remote)
++        except (OSError, WebSocketException, requests.RequestException) as exc:
++            raise AnisetteError(
++                "Could not reach the remote sign-in provider or Apple’s provisioning service.",
++                hint="Check your internet connection and retry ipa-sideload login --remote --check.",
++            ) from exc
++        except (ValueError, KeyError, TypeError) as exc:
++            raise AnisetteError("Remote sign-in setup returned invalid provisioning data.") from exc
++
++    def _enroll(self, remote: requests.Session) -> AnisetteData:
++        info = _request(remote, "GET", f"https://{HOST}/v3/client_info").json()
++        identity = secrets.token_bytes(16)
++        cached = {
++            "identifier": base64.b64encode(identity).decode("ascii"),
++            "client_info": _field(info, "client_info"),
++            "user_agent": _field(info, "user_agent"),
++        }
++        cached["adi_pb"] = self._provision(cached, identity)
++        data = self._headers(remote, cached)
++        if data is None:
++            raise AnisetteError("The remote provider rejected a newly provisioned device identity.")
++        atomic_write_json(self.state, cached)
++        return data
++
++    def _provision(self, cached: dict, identity: bytes) -> str:
++        headers = {
++            "User-Agent": cached["user_agent"],
++            "Content-Type": "text/x-xml-plist",
++            "Accept": "text/x-xml-plist",
++            "X-Apple-App-Info": "com.apple.gs.xcode.auth",
++            "Connection": "close",
++            "X-Mme-Client-Info": cached["client_info"],
++            "X-Apple-I-MD-LU": hashlib.sha256(identity).hexdigest(),
++            "X-Mme-Device-Id": str(UUID(bytes=identity)),
++            "X-Apple-Locale": "en_US",
++            "X-Apple-I-TimeZone": datetime.now().astimezone().tzname() or "GMT",
++            "X-Apple-I-Client-Time": _client_time(),
++        }
++        with requests.Session() as apple:
++            apple.trust_env = False
++            lookup = _request(apple, "GET", APPLE_LOOKUP, headers=headers)
++            urls = plistlib.loads(lookup.content)["urls"]
++            start = _apple_url(_field(urls, "midStartProvisioning"))
++            finish = _apple_url(_field(urls, "midFinishProvisioning"))
++
++            with connect(
++                f"wss://{HOST}/v3/provisioning_session",
++                proxy=None,
++                open_timeout=TIMEOUT,
++                close_timeout=2,
++                max_size=131072,
++            ) as socket:
++                self._receive(socket, "GiveIdentifier")
++                socket.send(json.dumps({"identifier": cached["identifier"]}))
++                self._receive(socket, "GiveStartProvisioningData")
++                started = self._apple_provision(apple, start, headers, {})
++                socket.send(json.dumps({"spim": _field(started, "spim")}))
++                challenge = self._receive(socket, "GiveEndProvisioningData")
++                finished = self._apple_provision(apple, finish, headers, {"cpim": _field(challenge, "cpim")})
++                socket.send(json.dumps({key: _field(finished, key) for key in ("ptm", "tk")}))
++                return _field(self._receive(socket, "ProvisioningSuccess"), "adi_pb")
++
++    @staticmethod
++    def _receive(socket: ClientConnection, expected: str) -> dict[str, object]:
++        message = json.loads(socket.recv(timeout=TIMEOUT))
++        if message["result"] != expected:
++            raise AnisetteError(f"The remote provider could not complete {expected} during provisioning.")
++        return message
++
++    @staticmethod
++    def _apple_provision(
++        apple: requests.Session, url: str, headers: dict[str, str], payload: dict[str, str],
++    ) -> dict[str, object]:
++        body = plistlib.dumps({"Header": {}, "Request": payload})
++        response = _request(apple, "POST", url, headers=headers, data=body)
++        return plistlib.loads(response.content)["Response"]
++
++    @staticmethod
++    def _headers(remote: requests.Session, cached: dict[str, object]) -> AnisetteData | None:
++        identifier = _field(cached, "identifier")
++        identity = base64.b64decode(identifier, validate=True)
++        device_id = str(UUID(bytes=identity))
++        adi_pb = _field(cached, "adi_pb")
++        base64.b64decode(adi_pb, validate=True)
++        result = _request(remote, "POST", f"https://{HOST}/v3/get_headers", json={
++            "identifier": identifier, "adi_pb": adi_pb,
++        }).json()
++        if not isinstance(result, dict):
++            raise ValueError("invalid headers response")
++        if result.get("result") == "GetHeadersError":
++            if "-45061" in str(result.get("message")):
++                return None
++            raise AnisetteError("The remote provider could not generate a sign-in header set.")
++        return AnisetteData(
++            machine_id=_field(result, "X-Apple-I-MD-M"),
++            one_time_password=_field(result, "X-Apple-I-MD"),
++            local_user_id=hashlib.sha256(identity).hexdigest(),
++            routing_info=int(_field(result, "X-Apple-I-MD-RINFO")),
++            device_unique_id=device_id,
++            device_serial=FALLBACK_DEVICE_SERIAL,
++            device_description=_field(cached, "client_info"),
++            locale="en_US",
++            timezone=datetime.now().astimezone().tzname() or "GMT",
++            client_time=_client_time(),
++            user_agent=_field(cached, "user_agent"),
++        )
 --- a/sideload/cache.py
 +++ b/sideload/cache.py
 @@ -393,6 +393,10 @@
@@ -64,15 +361,24 @@
  
 --- a/sideload/cli.py
 +++ b/sideload/cli.py
-@@ -151,6 +151,7 @@
+@@ -151,6 +151,16 @@
      auth_sub = auth.add_subparsers(dest="auth_command", required=True)
      auth_login = auth_sub.add_parser("login", help="log in and store a session in the Keychain")
      auth_login.add_argument("--email", help="Apple ID email (prompted when omitted)")
-+    auth_login.add_argument("--check", action="store_true", help="check local sign-in data without credentials")
++    auth_login.add_argument("--check", action="store_true", help="check sign-in data without credentials")
++    login_mode = auth_login.add_mutually_exclusive_group()
++    login_mode.add_argument(
++        "--remote", dest="remote_anisette", action="store_true", default=None,
++        help="use the public Mac sign-in data provider listed by SideStore",
++    )
++    login_mode.add_argument(
++        "--local", dest="remote_anisette", action="store_false",
++        help="use this Mac's local sign-in data",
++    )
      auth_login.add_argument(
          "--rotate-certificate",
          action="store_true",
-@@ -291,14 +292,18 @@
+@@ -291,14 +301,18 @@
          action="store_true",
          help="refresh every device that has install records",
      )
@@ -92,20 +398,32 @@
      daemon_sub.add_parser(
          "uninstall", help="unload and remove the refresh LaunchAgent plist"
      )
-@@ -535,6 +540,12 @@
+@@ -535,6 +549,24 @@
  
  def cmd_auth_login(args: argparse.Namespace) -> int:
      """Run Grand Slam login, prompting for password and 2FA code."""
-+    anisette_provider = anisette_mod.AnisetteProvider()
++    paths = config_mod.get_paths()
++    settings = config_mod.load_config(paths)
++    remote = getattr(args, "remote_anisette", None)
++    if remote is None:
++        remote = settings.remote_anisette
++    anisette_provider = anisette_mod.provider_for(paths, remote)
++    if remote:
++        from sideload.apple.remote_anisette import HOST
++
++        print(f"Using {HOST} for device sign-in data. Account authentication goes to Apple.", file=sys.stderr)
 +    anisette_provider.get_anisette()
 +    if getattr(args, "check", False):
-+        print("This Mac can generate local Apple Account sign-in data.")
++        if remote:
++            print("The remote provider generated Apple Account sign-in data.")
++        else:
++            print("This Mac can generate local Apple Account sign-in data.")
 +        return errors.EXIT_OK
 +
      email = args.email or _prompt("Apple ID: ")
      if not email:
          raise errors.UsageError("an Apple ID email is required")
-@@ -545,7 +556,6 @@
+@@ -545,24 +577,23 @@
      if not password:
          raise errors.AuthError("a password is required")
  
@@ -113,7 +431,18 @@
      client = auth_mod.GrandSlamClient(anisette_provider)
      session = client.authenticate(email, password, _make_code_provider())
      del password  # the password lives in memory only, never on disk
-@@ -563,6 +573,7 @@
+
+-    paths = config_mod.get_paths()
+     config_mod.ensure_dirs(paths)
+     store = keychain_mod.KeychainStore()
+     store.save_session(email, session)
+
+-    settings = config_mod.load_config(paths)
+     settings = replace(
+         settings,
+         email=email,
++        remote_anisette=remote,
+         rotate_certificate=bool(getattr(args, "rotate_certificate", False))
          or settings.rotate_certificate,
      )
      config_mod.save_config(paths, settings)
@@ -121,7 +450,7 @@
  
      print(f"account: {session.account.first_name} {session.account.last_name}".rstrip())
      print(f"dsid: {session.dsid}")
-@@ -710,6 +721,7 @@
+@@ -710,6 +741,7 @@
      session: AppleSession
      paths: config_mod.AppPaths
      cache: cache_mod.ResourceCache
@@ -129,7 +458,7 @@
  
  
  def _profile_covers(
-@@ -779,10 +791,17 @@
+@@ -779,10 +811,17 @@
      bundle_id: str,
      udid: str | None,
      certificate_der: bytes | None = None,
@@ -148,7 +477,7 @@
          print(f"profile: reused ({profile.uuid})")
          return profile
      if profile is not None:
-@@ -804,6 +823,8 @@
+@@ -804,6 +843,8 @@
              ),
          )
      profile_mod.assert_profile_usable(profile, udid, bundle_id)
@@ -157,7 +486,7 @@
      return profile
  
  
-@@ -830,6 +851,8 @@
+@@ -830,10 +871,12 @@
          supported_devices=getattr(args, "supported_devices", None),
          icon_path=getattr(args, "icon", None),
      )
@@ -166,7 +495,12 @@
      paths, settings, store, session = _load_session()
      cache = cache_mod.ResourceCache(paths)
  
-@@ -850,6 +873,9 @@
+-    anisette_provider = anisette_mod.AnisetteProvider()
++    anisette_provider = anisette_mod.provider_for(paths, settings.remote_anisette)
+     developer = developer_mod.DeveloperServiceClient(session, anisette_provider)
+
+     # step 3: pick the team
+@@ -850,6 +893,9 @@
      if not ipa_path.is_file():
          raise errors.UsageError(f"IPA file not found: {ipa_path}")
      bundle = ipa_mod.extract_ipa(ipa_path)
@@ -176,7 +510,7 @@
  
      # Plugin removal runs here on purpose: before the App ID, profile,
      # and entitlement loop below, with the bundle inventory recomputed
-@@ -998,6 +1024,8 @@
+@@ -998,6 +1044,8 @@
          resigned_bundle_id,
          udid,
          identity_certificate_der,
@@ -185,7 +519,7 @@
      )
      profiles_by_root: dict[Path, ProvisioningProfile] = {
          bundle.main_bundle.root: main_profile
-@@ -1027,6 +1055,8 @@
+@@ -1027,6 +1075,8 @@
              child_id,
              udid,
              identity_certificate_der,
@@ -194,7 +528,7 @@
          )
          app_bundle.embed_profile(child_profile.data)
          profiles_by_root[app_bundle.root] = child_profile
-@@ -1080,8 +1110,7 @@
+@@ -1080,8 +1130,7 @@
                      "  apps that need private entitlements install but are "
                      "killed at launch by amfid on a stock device"
                  )
@@ -204,7 +538,7 @@
  
      # steps 10 and 11: sign deepest first, then repack
      backend = signer_mod.KeychainSigner()
-@@ -1110,13 +1139,21 @@
+@@ -1110,13 +1159,21 @@
          session=session,
          paths=paths,
          cache=cache,
@@ -229,7 +563,7 @@
  
  
  def _run_certificate_sign(
-@@ -1127,14 +1164,6 @@
+@@ -1127,14 +1184,6 @@
      API call, no anisette, and no Keychain session happens anywhere in
      this path; the p12 passphrase is read with getpass.
      """
@@ -244,7 +578,7 @@
      ipa_path = Path(args.ipa).expanduser()
      output = (
          Path(str(getattr(args, "output", None))).expanduser()
-@@ -1143,8 +1172,8 @@
+@@ -1143,8 +1192,8 @@
      )
      return certificate_mod.sign_with_certificate(
          ipa_path=ipa_path,
@@ -255,7 +589,7 @@
          output_path=output,
          udid=udid,
          bundle_id_override=getattr(args, "bundle_id", None),
-@@ -1215,6 +1244,7 @@
+@@ -1215,6 +1264,7 @@
      profile_uuid: str,
      dsid: str,
      ipa_path: str | None = None,
@@ -263,7 +597,7 @@
  ) -> None:
      """Record the install for doctor and refreshes, remember the
      default device, and print the closing line."""
-@@ -1227,8 +1257,11 @@
+@@ -1227,8 +1277,11 @@
          udid=udid,
          installed_at=datetime.now(UTC),
          ipa_path=ipa_path,
@@ -275,7 +609,7 @@
      cache_mod.ResourceCache(paths).record_install(record)
      _remember_default_device(udid)
      print(f"installed: {resigned_bundle_id}")
-@@ -1268,6 +1301,7 @@
+@@ -1268,6 +1321,7 @@
              profile_uuid=cert_outcome.profile.uuid,
              dsid=cert_outcome.profile.team_identifier,
              ipa_path=str(Path(args.ipa).expanduser().resolve()),
@@ -283,7 +617,7 @@
          )
          return 0
  
-@@ -1286,11 +1320,24 @@
+@@ -1286,11 +1340,24 @@
          profile_uuid=outcome.profile.uuid,
          dsid=outcome.session.dsid,
          ipa_path=str(Path(args.ipa).expanduser().resolve()),
@@ -308,7 +642,7 @@
  
  
  def _refresh_targets(
-@@ -1330,6 +1377,7 @@
+@@ -1330,6 +1397,7 @@
      cache: cache_mod.ResourceCache,
      session_dsid: str,
      work_dir: Path,
@@ -316,7 +650,7 @@
  ) -> daemon_mod.RefreshAppOutcome:
      """Refresh one app: re-sign it from its recorded source IPA with the
      cached certificate, App ID, and profile (reused by the sign
-@@ -1360,7 +1408,15 @@
+@@ -1360,7 +1428,15 @@
              f"installed with another Apple ID (dsid {record.dsid}); "
              "log in with that account to refresh it",
          )
@@ -333,7 +667,7 @@
      if ipa_path is None:
          # The record is kept; the file may come back.
          return _outcome(
-@@ -1369,13 +1425,20 @@
+@@ -1369,13 +1445,20 @@
          )
  
      output = work_dir / f"{ipa_path.stem}.refresh.ipa"
@@ -355,7 +689,7 @@
      )
      try:
          device_name: str | None = None
-@@ -1396,6 +1459,7 @@
+@@ -1396,6 +1479,7 @@
              outcome.output_ipa,
              _progress,
              bundle_id=outcome.resigned_bundle_id,
@@ -363,7 +697,7 @@
          )
      except errors.SessionExpiredError:
          # Stop the whole run: no Apple call beyond the first rejection.
-@@ -1412,7 +1476,12 @@
+@@ -1412,7 +1496,12 @@
          return _outcome(daemon_mod.RefreshStatus.FAILED, exc.message)
  
      cache.record_install(
@@ -377,7 +711,7 @@
      )
      return _outcome(daemon_mod.RefreshStatus.REFRESHED, f"re-signed from {ipa_path}")
  
-@@ -1428,6 +1497,9 @@
+@@ -1428,6 +1517,9 @@
      """
      if args.all and args.udid:
          raise errors.UsageError("--all and --udid are mutually exclusive")
@@ -387,7 +721,7 @@
      paths, settings, _store, session = _load_session()
      daemon_mod.assert_no_pending_rotation(settings)
      cache = cache_mod.ResourceCache(paths)
-@@ -1438,16 +1510,78 @@
+@@ -1438,16 +1530,78 @@
          return errors.EXIT_ERROR
  
      connected = {
@@ -469,7 +803,7 @@
                  outcomes.extend(
                      daemon_mod.skip_outcomes(records, "device not connected")
                  )
-@@ -1482,8 +1616,9 @@
+@@ -1482,8 +1636,9 @@
                          device_udid,
                          transport,
                          cache,
@@ -480,7 +814,7 @@
                      )
                  )
      print(daemon_mod.format_refresh_summary(outcomes), end="")
-@@ -1495,8 +1630,27 @@
+@@ -1495,8 +1650,27 @@
  
  def cmd_daemon_install(args: argparse.Namespace) -> int:
      """Write and load the daily refresh LaunchAgent plist."""
@@ -509,7 +843,7 @@
      plist_path = agent.install()
      print(f"launch agent: {plist_path}")
      print(f"command: {' '.join(daemon_mod.refresh_program_arguments())}")
-@@ -1531,6 +1685,8 @@
+@@ -1531,6 +1705,8 @@
      state = "present" if status.plist_exists else "missing"
      print(f"plist: {state} ({agent.paths.plist_path})")
      print("agent: loaded" if status.loaded else "agent: not loaded")
@@ -518,7 +852,7 @@
      print(f"log: {agent.paths.log_path}")
      return 0
  
-@@ -1644,7 +1800,24 @@
+@@ -1644,7 +1820,24 @@
              handler = _DAEMON_HANDLERS[args.daemon_command]
          else:
              handler = _COMMAND_HANDLERS[args.command]
@@ -546,7 +880,15 @@
          print("run: sideload auth login", file=sys.stderr)
 --- a/sideload/config.py
 +++ b/sideload/config.py
-@@ -156,6 +156,10 @@
+@@ -114,6 +114,7 @@
+     selected_team: str | None = None
+     default_device: str | None = None
+     rotate_certificate: bool = False
++    remote_anisette: bool = False
+
+
+ def _safe_component(value: str, label: str) -> str:
+@@ -156,6 +157,10 @@
      for directory in directories:
          directory.mkdir(parents=True, exist_ok=True)
          os.chmod(directory, 0o700)
@@ -557,6 +899,22 @@
  
  
  def find_tool(name: str) -> str | None:
+@@ -203,6 +208,7 @@
+         selected_team=selected_team if isinstance(selected_team, str) and selected_team else None,
+         default_device=default_device if isinstance(default_device, str) and default_device else None,
+         rotate_certificate=rotate is True,
++        remote_anisette=raw.get("remote_anisette") is True,
+     )
+
+
+@@ -213,6 +219,7 @@
+         "selected_team": settings.selected_team,
+         "default_device": settings.default_device,
+         "rotate_certificate": settings.rotate_certificate,
++        "remote_anisette": settings.remote_anisette,
+     }
+     atomic_write_json(config_path(paths), payload)
+
 --- a/sideload/daemon.py
 +++ b/sideload/daemon.py
 @@ -35,12 +35,18 @@
@@ -779,7 +1137,15 @@
              raise DeviceError(
 --- a/sideload/models.py
 +++ b/sideload/models.py
-@@ -235,6 +235,8 @@
+@@ -55,6 +55,7 @@
+     locale: str
+     timezone: str
+     client_time: str
++    user_agent: str | None = None
+
+
+ @dataclass(frozen=True)
+@@ -235,6 +236,8 @@
      udid: str
      installed_at: datetime
      ipa_path: str | None = None

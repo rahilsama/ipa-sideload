@@ -12,6 +12,7 @@ team=''
 p12=''
 profile=''
 login_check=0
+login_mode=''
 action=install
 transport=USB
 discovery_flag=-l
@@ -21,7 +22,7 @@ usage() {
 Usage
   ipa-sideload [--wifi] [--directory DIR | IPA] [--udid UDID] [--team TEAM_ID]
   ipa-sideload [--wifi] IPA --p12 CERTIFICATE --profile MOBILEPROVISION
-  ipa-sideload login [--check]
+  ipa-sideload login [--local | --remote] [--check]
   ipa-sideload --devices [--wifi]
   ipa-sideload --pair [--udid UDID]
   ipa-sideload daemon start|status|run|stop
@@ -59,6 +60,10 @@ while (( $# )); do
   case $1 in
     -h|--help) usage; exit 0 ;;
     --check) login_check=1 ;;
+    --local|--remote)
+      [[ -z $login_mode || $login_mode == $1 ]] || die 'Choose either --local or --remote.'
+      login_mode=$1
+      ;;
     --wifi) transport=Wi-Fi; discovery_flag=-n ;;
     login|--login|--devices|--pair)
       [[ $action == install ]] || die 'Choose one action per command.'
@@ -92,7 +97,9 @@ done
 
 [[ -x $backend[1] ]] || die "Run the setup script in $project_dir first."
 
-(( ! login_check )) || [[ $action == login ]] || die 'Use --check with ipa-sideload login.'
+if (( login_check )) || [[ -n $login_mode ]]; then
+  [[ $action == login ]] || die 'Use --check, --local, and --remote with ipa-sideload login.'
+fi
 if [[ -n $p12 || -n $profile ]]; then
   [[ $action == install && -n $p12 && -n $profile ]] || die 'Pass --p12 and --profile together when installing an IPA.'
   [[ -f $p12 && -r $p12 ]] || die "Cannot read signing certificate: $p12"
@@ -108,12 +115,14 @@ fi
 
 case $action in
   login)
-    [[ -z $ipa ]] || die 'Usage: ipa-sideload login [--check]'
+    [[ -z $ipa ]] || die 'Usage: ipa-sideload login [--local | --remote] [--check]'
+    login_args=( auth login )
+    [[ -z $login_mode ]] || login_args+=( "$login_mode" )
     if (( login_check )); then
-      exec "${backend[@]}" auth login --check
+      exec "${backend[@]}" "${login_args[@]}" --check
     fi
     [[ -t 0 ]] || die 'Run ipa-sideload login in an interactive terminal.'
-    exec "${backend[@]}" auth login
+    exec "${backend[@]}" "${login_args[@]}"
     ;;
 esac
 

@@ -16,13 +16,16 @@ The installer adds the command under `~/.local/bin`. Add the `export PATH` line 
 
 `ipa-sideload login` prompts for your Apple Account email, password, and any two-factor verification code. It sets the account used to sign apps and saves the sign-in session in your Mac’s Keychain. Run `ipa-sideload login` again to switch accounts. [Signing tool documentation](https://github.com/darkamenosa/sideload/tree/f014cf0254dc7b61133c5a676577f15b1cd42038#security-model)
 
-If macOS reports `AOSKit -45070` or missing `X-Apple-MD`, check whether the Mac can generate local sign-in data:
+If macOS reports `AOSKit -45070` or missing `X-Apple-MD`, use the remote sign-in option.
 
 ```sh
-ipa-sideload login --check
+ipa-sideload login --remote
+ipa-sideload
 ```
 
-This check uses no Apple Account credentials. Some macOS builds fail to provide this data to command-line sideloaders. If the check fails, you can sign with your own Apple Development certificate and a matching provisioning profile that includes the iPhone. [Report of the same macOS error](https://github.com/johnbuckman/SideStep/issues/6) · [Apple’s provisioning profile instructions](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
+Remote mode contacts `mac-ani.jkcoxson.com`, a public provider listed by SideStore. The provider sees a generated device identifier and device provisioning data. Account authentication, including two-factor verification, goes directly to Apple. After a successful login, signing and background refresh use the saved mode. Run `ipa-sideload login --local` to change back. Add `--check` to either login command to test the provider without entering Apple Account credentials or changing the saved mode. [SideStore’s provider list](https://github.com/SideStore/anisette-servers/blob/main/servers.json)
+
+You can also sign with an Apple Development certificate and a matching provisioning profile that includes the iPhone. [Apple’s provisioning profile instructions](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
 
 ```sh
 ipa-sideload ~/Downloads/'My App.ipa' --p12 developer.p12 --profile app.mobileprovision

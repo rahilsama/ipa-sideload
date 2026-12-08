@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.0
+
+- Add `ipa-sideload login --remote` for Macs that cannot generate local Apple Account sign-in data.
+- Reuse the selected provider for signing, later logins, and background refresh. Use `login --local` to switch back and `--check` to test either provider without an account.
+
 ## v0.3.0
 
 - Check local Apple sign-in data before asking for credentials, and expose the check as `ipa-sideload login --check`.

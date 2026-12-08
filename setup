@@ -55,7 +55,7 @@ else
     staged_venv="$scratch_dir/venv"
     backend='sideload @ git+https://github.com/darkamenosa/sideload.git@f014cf0254dc7b61133c5a676577f15b1cd42038'
     uv venv --python 3.12 --relocatable "$staged_venv"
-    uv pip install --link-mode copy --python "$staged_venv/bin/python" "$backend"
+    uv pip install --link-mode copy --python "$staged_venv/bin/python" "$backend" 'websockets==16.0'
     site_dir=$(site_packages "$staged_venv")
     /usr/bin/patch -f -F 0 -d "$site_dir" -p1 < "$patch_file"
     "$staged_venv/bin/python" -m sideload --help >/dev/null
