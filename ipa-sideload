@@ -9,6 +9,9 @@ directory=$HOME/Downloads
 ipa=''
 udid=''
 team=''
+p12=''
+profile=''
+login_check=0
 action=install
 transport=USB
 discovery_flag=-l
@@ -17,7 +20,8 @@ usage() {
   cat <<'EOF'
 Usage
   ipa-sideload [--wifi] [--directory DIR | IPA] [--udid UDID] [--team TEAM_ID]
-  ipa-sideload login
+  ipa-sideload [--wifi] IPA --p12 CERTIFICATE --profile MOBILEPROVISION
+  ipa-sideload login [--check]
   ipa-sideload --devices [--wifi]
   ipa-sideload --pair [--udid UDID]
   ipa-sideload daemon start|status|run|stop
@@ -54,17 +58,20 @@ fi
 while (( $# )); do
   case $1 in
     -h|--help) usage; exit 0 ;;
+    --check) login_check=1 ;;
     --wifi) transport=Wi-Fi; discovery_flag=-n ;;
     login|--login|--devices|--pair)
       [[ $action == install ]] || die 'Choose one action per command.'
       action=${1#--}
       ;;
-    --directory|--udid|--team)
+    --directory|--udid|--team|--p12|--profile)
       [[ -n ${2:-} && $2 != --* ]] || die "Missing value for $1."
       case $1 in
         --directory) directory=$2 ;;
         --udid) udid=$2 ;;
         --team) team=$2 ;;
+        --p12) p12=$2 ;;
+        --profile) profile=$2 ;;
       esac
       shift
       ;;
@@ -85,6 +92,14 @@ done
 
 [[ -x $backend[1] ]] || die "Run the setup script in $project_dir first."
 
+(( ! login_check )) || [[ $action == login ]] || die 'Use --check with ipa-sideload login.'
+if [[ -n $p12 || -n $profile ]]; then
+  [[ $action == install && -n $p12 && -n $profile ]] || die 'Pass --p12 and --profile together when installing an IPA.'
+  [[ -f $p12 && -r $p12 ]] || die "Cannot read signing certificate: $p12"
+  [[ -f $profile && -r $profile ]] || die "Cannot read provisioning profile: $profile"
+  [[ -t 0 ]] || die 'Run certificate-based signing in an interactive terminal to enter the certificate passphrase.'
+fi
+
 export IPA_SIDELOAD_NETWORK=0
 if [[ $transport == Wi-Fi ]]; then
   [[ $action != pair ]] || die 'Pair your iPhone over USB with ipa-sideload --pair.'
@@ -93,7 +108,10 @@ fi
 
 case $action in
   login)
-    [[ -z $ipa ]] || die 'Usage: ipa-sideload login'
+    [[ -z $ipa ]] || die 'Usage: ipa-sideload login [--check]'
+    if (( login_check )); then
+      exec "${backend[@]}" auth login --check
+    fi
     [[ -t 0 ]] || die 'Run ipa-sideload login in an interactive terminal.'
     exec "${backend[@]}" auth login
     ;;
@@ -167,11 +185,12 @@ ln -s "${ipa:A}" "$work_dir/selected.ipa" || die 'Could not stage the selected I
 
 install_args=(install "$work_dir/selected.ipa" "--udid=$udid")
 [[ -z $team ]] || install_args+=( "--team=$team" )
+[[ -z $p12 ]] || install_args+=( "--p12=${p12:A}" "--profile=${profile:A}" )
 
 printf 'Installing %q over %s on device %s\n' "${ipa:t}" "$transport" "$udid"
 "${backend[@]}" "${install_args[@]}"
 result=$?
-if (( result == 3 )); then
+if (( result == 3 )) && [[ -z $p12 ]]; then
   if [[ ! -t 0 ]]; then
     print -ru2 -- 'Run ipa-sideload login in an interactive terminal, then retry.'
     exit 3

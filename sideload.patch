@@ -1,6 +1,32 @@
 --- a/sideload/apple/anisette.py
 +++ b/sideload/apple/anisette.py
-@@ -262,10 +262,11 @@
+@@ -205,15 +205,17 @@
+                 f"AOSUtilities could not produce OTP headers: {exc}",
+                 hint="sign in to an Apple ID once in System Settings so this Mac is provisioned",
+             ) from exc
+-        if raw is None:
+-            raise AnisetteError(
+-                "AOSUtilities returned no one time password headers.",
+-                hint="this Mac is not provisioned for Apple services yet; sign in with an Apple ID once",
++        headers = {
++            str(key): str(value) for key, value in dict(raw or {}).items() if value is not None
++        }
++        missing = [key for key in ("X-Apple-MD", "X-Apple-MD-M") if not headers.get(key, "").strip()]
++        if missing:
++            raise AnisetteError(
++                "macOS could not generate local Apple Account sign-in data "
++                f"(missing {', '.join(missing)}).",
++                hint=("Check your Apple Account in System Settings, then run ipa-sideload login --check. "
++                      "For certificate signing, use --p12 and --profile with your Apple-issued files."),
+             )
+-        headers = {str(key): str(value) for key, value in dict(raw).items()}
+-        for key in ("X-Apple-MD", "X-Apple-MD-M"):
+-            if not headers.get(key):
+-                raise AnisetteError(f"The AOSUtilities OTP response lacks the {key} value.")
+         return headers
+ 
+     def _machine_serial(self) -> str:
+@@ -262,10 +264,11 @@
              and groups[0].startswith("<")
              and groups[1].startswith("<")
          ):
@@ -38,7 +64,15 @@
  
 --- a/sideload/cli.py
 +++ b/sideload/cli.py
-@@ -291,14 +291,18 @@
+@@ -151,6 +151,7 @@
+     auth_sub = auth.add_subparsers(dest="auth_command", required=True)
+     auth_login = auth_sub.add_parser("login", help="log in and store a session in the Keychain")
+     auth_login.add_argument("--email", help="Apple ID email (prompted when omitted)")
++    auth_login.add_argument("--check", action="store_true", help="check local sign-in data without credentials")
+     auth_login.add_argument(
+         "--rotate-certificate",
+         action="store_true",
+@@ -291,14 +292,18 @@
          action="store_true",
          help="refresh every device that has install records",
      )
@@ -58,7 +92,28 @@
      daemon_sub.add_parser(
          "uninstall", help="unload and remove the refresh LaunchAgent plist"
      )
-@@ -563,6 +567,7 @@
+@@ -535,6 +540,12 @@
+ 
+ def cmd_auth_login(args: argparse.Namespace) -> int:
+     """Run Grand Slam login, prompting for password and 2FA code."""
++    anisette_provider = anisette_mod.AnisetteProvider()
++    anisette_provider.get_anisette()
++    if getattr(args, "check", False):
++        print("This Mac can generate local Apple Account sign-in data.")
++        return errors.EXIT_OK
++
+     email = args.email or _prompt("Apple ID: ")
+     if not email:
+         raise errors.UsageError("an Apple ID email is required")
+@@ -545,7 +556,6 @@
+     if not password:
+         raise errors.AuthError("a password is required")
+ 
+-    anisette_provider = anisette_mod.AnisetteProvider()
+     client = auth_mod.GrandSlamClient(anisette_provider)
+     session = client.authenticate(email, password, _make_code_provider())
+     del password  # the password lives in memory only, never on disk
+@@ -563,6 +573,7 @@
          or settings.rotate_certificate,
      )
      config_mod.save_config(paths, settings)
@@ -66,7 +121,7 @@
  
      print(f"account: {session.account.first_name} {session.account.last_name}".rstrip())
      print(f"dsid: {session.dsid}")
-@@ -710,6 +715,7 @@
+@@ -710,6 +721,7 @@
      session: AppleSession
      paths: config_mod.AppPaths
      cache: cache_mod.ResourceCache
@@ -74,7 +129,7 @@
  
  
  def _profile_covers(
-@@ -779,10 +785,17 @@
+@@ -779,10 +791,17 @@
      bundle_id: str,
      udid: str | None,
      certificate_der: bytes | None = None,
@@ -93,7 +148,7 @@
          print(f"profile: reused ({profile.uuid})")
          return profile
      if profile is not None:
-@@ -804,6 +817,8 @@
+@@ -804,6 +823,8 @@
              ),
          )
      profile_mod.assert_profile_usable(profile, udid, bundle_id)
@@ -102,7 +157,7 @@
      return profile
  
  
-@@ -830,6 +845,8 @@
+@@ -830,6 +851,8 @@
          supported_devices=getattr(args, "supported_devices", None),
          icon_path=getattr(args, "icon", None),
      )
@@ -111,7 +166,7 @@
      paths, settings, store, session = _load_session()
      cache = cache_mod.ResourceCache(paths)
  
-@@ -850,6 +867,9 @@
+@@ -850,6 +873,9 @@
      if not ipa_path.is_file():
          raise errors.UsageError(f"IPA file not found: {ipa_path}")
      bundle = ipa_mod.extract_ipa(ipa_path)
@@ -121,7 +176,7 @@
  
      # Plugin removal runs here on purpose: before the App ID, profile,
      # and entitlement loop below, with the bundle inventory recomputed
-@@ -998,6 +1018,8 @@
+@@ -998,6 +1024,8 @@
          resigned_bundle_id,
          udid,
          identity_certificate_der,
@@ -130,7 +185,7 @@
      )
      profiles_by_root: dict[Path, ProvisioningProfile] = {
          bundle.main_bundle.root: main_profile
-@@ -1027,6 +1049,8 @@
+@@ -1027,6 +1055,8 @@
              child_id,
              udid,
              identity_certificate_der,
@@ -139,7 +194,7 @@
          )
          app_bundle.embed_profile(child_profile.data)
          profiles_by_root[app_bundle.root] = child_profile
-@@ -1080,8 +1104,7 @@
+@@ -1080,8 +1110,7 @@
                      "  apps that need private entitlements install but are "
                      "killed at launch by amfid on a stock device"
                  )
@@ -149,7 +204,7 @@
  
      # steps 10 and 11: sign deepest first, then repack
      backend = signer_mod.KeychainSigner()
-@@ -1110,6 +1133,7 @@
+@@ -1110,13 +1139,21 @@
          session=session,
          paths=paths,
          cache=cache,
@@ -157,7 +212,50 @@
      )
  
  
-@@ -1215,6 +1239,7 @@
+ def _certificate_signing_requested(args: argparse.Namespace) -> bool:
+-    """True when --p12 or --profile was passed; the pair is validated
+-    together in _run_certificate_sign."""
+-    return bool(getattr(args, "p12", None)) or bool(getattr(args, "profile", None))
++    """Select certificate signing and validate its arguments before device access."""
++    has_p12 = bool(getattr(args, "p12", None))
++    has_profile = bool(getattr(args, "profile", None))
++    if has_p12 != has_profile:
++        missing = "--profile" if has_p12 else "--p12"
++        raise errors.UsageError(
++            "--p12 and --profile must be passed together",
++            hint=f"pass {missing} as well, or drop both to sign with an Apple ID session",
++        )
++    return has_p12
+ 
+ 
+ def _run_certificate_sign(
+@@ -1127,14 +1164,6 @@
+     API call, no anisette, and no Keychain session happens anywhere in
+     this path; the p12 passphrase is read with getpass.
+     """
+-    p12_value = getattr(args, "p12", None)
+-    profile_value = getattr(args, "profile", None)
+-    if not p12_value or not profile_value:
+-        missing = "--profile" if p12_value else "--p12"
+-        raise errors.UsageError(
+-            "--p12 and --profile must be passed together",
+-            hint=f"pass {missing} as well, or drop both to sign with an Apple ID session",
+-        )
+     ipa_path = Path(args.ipa).expanduser()
+     output = (
+         Path(str(getattr(args, "output", None))).expanduser()
+@@ -1143,8 +1172,8 @@
+     )
+     return certificate_mod.sign_with_certificate(
+         ipa_path=ipa_path,
+-        p12_path=Path(str(p12_value)).expanduser(),
+-        profile_path=Path(str(profile_value)).expanduser(),
++        p12_path=Path(args.p12).expanduser(),
++        profile_path=Path(args.profile).expanduser(),
+         output_path=output,
+         udid=udid,
+         bundle_id_override=getattr(args, "bundle_id", None),
+@@ -1215,6 +1244,7 @@
      profile_uuid: str,
      dsid: str,
      ipa_path: str | None = None,
@@ -165,7 +263,7 @@
  ) -> None:
      """Record the install for doctor and refreshes, remember the
      default device, and print the closing line."""
-@@ -1227,8 +1252,11 @@
+@@ -1227,8 +1257,11 @@
          udid=udid,
          installed_at=datetime.now(UTC),
          ipa_path=ipa_path,
@@ -177,7 +275,7 @@
      cache_mod.ResourceCache(paths).record_install(record)
      _remember_default_device(udid)
      print(f"installed: {resigned_bundle_id}")
-@@ -1268,6 +1296,7 @@
+@@ -1268,6 +1301,7 @@
              profile_uuid=cert_outcome.profile.uuid,
              dsid=cert_outcome.profile.team_identifier,
              ipa_path=str(Path(args.ipa).expanduser().resolve()),
@@ -185,7 +283,7 @@
          )
          return 0
  
-@@ -1286,11 +1315,24 @@
+@@ -1286,11 +1320,24 @@
          profile_uuid=outcome.profile.uuid,
          dsid=outcome.session.dsid,
          ipa_path=str(Path(args.ipa).expanduser().resolve()),
@@ -210,7 +308,7 @@
  
  
  def _refresh_targets(
-@@ -1330,6 +1372,7 @@
+@@ -1330,6 +1377,7 @@
      cache: cache_mod.ResourceCache,
      session_dsid: str,
      work_dir: Path,
@@ -218,7 +316,7 @@
  ) -> daemon_mod.RefreshAppOutcome:
      """Refresh one app: re-sign it from its recorded source IPA with the
      cached certificate, App ID, and profile (reused by the sign
-@@ -1360,7 +1403,15 @@
+@@ -1360,7 +1408,15 @@
              f"installed with another Apple ID (dsid {record.dsid}); "
              "log in with that account to refresh it",
          )
@@ -235,7 +333,7 @@
      if ipa_path is None:
          # The record is kept; the file may come back.
          return _outcome(
-@@ -1369,13 +1420,20 @@
+@@ -1369,13 +1425,20 @@
          )
  
      output = work_dir / f"{ipa_path.stem}.refresh.ipa"
@@ -257,7 +355,7 @@
      )
      try:
          device_name: str | None = None
-@@ -1396,6 +1454,7 @@
+@@ -1396,6 +1459,7 @@
              outcome.output_ipa,
              _progress,
              bundle_id=outcome.resigned_bundle_id,
@@ -265,7 +363,7 @@
          )
      except errors.SessionExpiredError:
          # Stop the whole run: no Apple call beyond the first rejection.
-@@ -1412,7 +1471,12 @@
+@@ -1412,7 +1476,12 @@
          return _outcome(daemon_mod.RefreshStatus.FAILED, exc.message)
  
      cache.record_install(
@@ -279,7 +377,7 @@
      )
      return _outcome(daemon_mod.RefreshStatus.REFRESHED, f"re-signed from {ipa_path}")
  
-@@ -1428,6 +1492,9 @@
+@@ -1428,6 +1497,9 @@
      """
      if args.all and args.udid:
          raise errors.UsageError("--all and --udid are mutually exclusive")
@@ -289,7 +387,7 @@
      paths, settings, _store, session = _load_session()
      daemon_mod.assert_no_pending_rotation(settings)
      cache = cache_mod.ResourceCache(paths)
-@@ -1438,16 +1505,78 @@
+@@ -1438,16 +1510,78 @@
          return errors.EXIT_ERROR
  
      connected = {
@@ -371,7 +469,7 @@
                  outcomes.extend(
                      daemon_mod.skip_outcomes(records, "device not connected")
                  )
-@@ -1482,8 +1611,9 @@
+@@ -1482,8 +1616,9 @@
                          device_udid,
                          transport,
                          cache,
@@ -382,7 +480,7 @@
                      )
                  )
      print(daemon_mod.format_refresh_summary(outcomes), end="")
-@@ -1495,8 +1625,27 @@
+@@ -1495,8 +1630,27 @@
  
  def cmd_daemon_install(args: argparse.Namespace) -> int:
      """Write and load the daily refresh LaunchAgent plist."""
@@ -411,7 +509,7 @@
      plist_path = agent.install()
      print(f"launch agent: {plist_path}")
      print(f"command: {' '.join(daemon_mod.refresh_program_arguments())}")
-@@ -1531,6 +1680,8 @@
+@@ -1531,6 +1685,8 @@
      state = "present" if status.plist_exists else "missing"
      print(f"plist: {state} ({agent.paths.plist_path})")
      print("agent: loaded" if status.loaded else "agent: not loaded")
@@ -420,7 +518,7 @@
      print(f"log: {agent.paths.log_path}")
      return 0
  
-@@ -1644,7 +1795,24 @@
+@@ -1644,7 +1800,24 @@
              handler = _DAEMON_HANDLERS[args.daemon_command]
          else:
              handler = _COMMAND_HANDLERS[args.command]
@@ -435,7 +533,7 @@
 +                    return errors.EXIT_OK
 +                raise errors.DaemonError("another signing or refresh operation is running; try again shortly")
 +            result = handler(args)
-+        if args.command == "auth" and args.auth_command == "login" and result == errors.EXIT_OK:
++        if args.command == "auth" and args.auth_command == "login" and not args.check and result == errors.EXIT_OK:
 +            agent = daemon_mod.RefreshDaemon()
 +            if agent.paths.plist_path.is_file():
 +                try:

@@ -104,6 +104,7 @@ class BackgroundRefreshTests(unittest.TestCase):
         self.assertTrue(daemon.needs_login_path(self.paths).is_file())
 
         with (
+            patch.object(cli.anisette_mod.AnisetteProvider, "get_anisette"),
             patch.object(cli.getpass, "getpass", return_value="test-password"),
             patch.object(cli.auth_mod, "GrandSlamClient") as auth,
             patch.object(cli.keychain_mod, "KeychainStore"),

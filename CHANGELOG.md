@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.0
+
+- Check local Apple sign-in data before asking for credentials, and expose the check as `ipa-sideload login --check`.
+- Support installing with an Apple-issued certificate and provisioning profile when local Apple Account sign-in is unavailable.
+
 ## v0.2.0
 
 - Add an opt-in macOS LaunchAgent that renews and reinstalls tracked apps over USB or Wi-Fi within two days of expiration.

@@ -16,6 +16,20 @@ The installer adds the command under `~/.local/bin`. Add the `export PATH` line 
 
 `ipa-sideload login` prompts for your Apple Account email, password, and any two-factor verification code. It sets the account used to sign apps and saves the sign-in session in your Mac’s Keychain. Run `ipa-sideload login` again to switch accounts. [Signing tool documentation](https://github.com/darkamenosa/sideload/tree/f014cf0254dc7b61133c5a676577f15b1cd42038#security-model)
 
+If macOS reports `AOSKit -45070` or missing `X-Apple-MD`, check whether the Mac can generate local sign-in data:
+
+```sh
+ipa-sideload login --check
+```
+
+This check uses no Apple Account credentials. Some macOS builds fail to provide this data to command-line sideloaders. If the check fails, you can sign with your own Apple Development certificate and a matching provisioning profile that includes the iPhone. [Report of the same macOS error](https://github.com/johnbuckman/SideStep/issues/6) · [Apple’s provisioning profile instructions](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
+
+```sh
+ipa-sideload ~/Downloads/'My App.ipa' --p12 developer.p12 --profile app.mobileprovision
+```
+
+Certificate signing prompts for the `.p12` passphrase. It uses an existing profile, which you renew separately. IPAs with extensions require a profile that covers those extensions.
+
 You can also download the ZIP from Releases, extract it, then run `./setup` and `./ipa-sideload login` from that folder. Setup installs missing tools, creates a local Python 3.12 environment, and adds the Apple WWDR G3 intermediate certificate to your login Keychain if needed. [GitHub Releases](https://github.com/rahilsama/ipa-sideload/releases/latest) · [Apple’s signing certificate documentation](https://developer.apple.com/help/account/certificates/wwdr-intermediate-certificates)
 
 ## Use
